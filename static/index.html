@@ -1,0 +1,414 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>两工位窄带链路 · 套印偏差联合训练试跑台</title>
+<style>
+  :root {
+    --bg: #0f1420; --panel: #171f30; --panel2: #1d2740;
+    --line: #2b3856; --txt: #e6ecf8; --muted: #93a1c0; --accent: #5eead4;
+    --accent2: #60a5fa; --warn: #fbbf24; --bad: #f87171; --good: #34d399;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: linear-gradient(180deg,#0c111d,#0f1420 240px); color: var(--txt);
+         font: 14px/1.55 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+  header { padding: 22px 28px 10px; max-width: 1180px; margin: 0 auto; }
+  h1 { font-size: 20px; margin: 0 0 6px; letter-spacing: .5px; }
+  .sub { color: var(--muted); font-size: 13px; max-width: 900px; }
+  .badge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px;
+           border: 1px solid var(--line); color: var(--muted); margin-left: 8px; vertical-align: middle; }
+  .badge.ok { color: var(--good); border-color: rgba(52,211,153,.5); }
+  .badge.err { color: var(--bad); border-color: rgba(248,113,113,.5); }
+  main { max-width: 1180px; margin: 0 auto; padding: 8px 28px 60px; display: grid; gap: 18px; }
+  section.card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 18px 20px; }
+  h2 { font-size: 15px; margin: 0 0 4px; display: flex; align-items: center; gap: 8px; }
+  h2 .tag { font-size: 11px; color: #0b1220; background: var(--accent); border-radius: 6px; padding: 1px 7px; font-weight: 700; }
+  .hint { color: var(--muted); font-size: 12.5px; margin: 0 0 14px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 12px 18px; align-items: flex-end; }
+  label.field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+  input[type=number], select { background: var(--panel2); border: 1px solid var(--line); color: var(--txt);
+        border-radius: 8px; padding: 7px 9px; font: 13px var(--mono); width: 104px; }
+  input[type=number].wide { width: 130px; }
+  .caps { display: flex; gap: 6px; flex-wrap: wrap; }
+  .caps label { background: var(--panel2); border: 1px solid var(--line); border-radius: 999px;
+        padding: 5px 11px; font: 12px var(--mono); cursor: pointer; color: var(--muted); }
+  .caps input { display: none; }
+  .caps label:has(input:checked) { color: #06281f; background: var(--accent); border-color: var(--accent); font-weight: 700; }
+  button.run { background: linear-gradient(135deg,#2dd4bf,#3b82f6); color: #06121f; border: 0;
+        border-radius: 9px; padding: 9px 20px; font-size: 13.5px; font-weight: 700; cursor: pointer; }
+  button.run:disabled { opacity: .55; cursor: wait; }
+  button.ghost { background: var(--panel2); color: var(--txt); border: 1px solid var(--line);
+        border-radius: 9px; padding: 8px 14px; font-size: 13px; cursor: pointer; }
+  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  @media (max-width: 900px) { .row2 { grid-template-columns: 1fr; } }
+  .charts { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 14px; }
+  @media (max-width: 900px) { .charts { grid-template-columns: 1fr; } }
+  .chart-box { background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+  .chart-box h3 { margin: 0 0 6px; font-size: 12.5px; color: var(--muted); font-weight: 600; }
+  svg { width: 100%; height: 210px; display: block; }
+  table { border-collapse: collapse; width: 100%; font: 12px var(--mono); margin-top: 12px; }
+  th, td { padding: 5px 8px; border-bottom: 1px solid rgba(43,56,86,.6); text-align: right; white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--muted); font-weight: 600; position: sticky; top: 0; background: var(--panel); }
+  .table-wrap { max-height: 340px; overflow: auto; border: 1px solid var(--line); border-radius: 10px; }
+  .pill { padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+  .pill.good { background: rgba(52,211,153,.15); color: var(--good); }
+  .pill.bad { background: rgba(248,113,113,.15); color: var(--bad); }
+  .pill.warn { background: rgba(251,191,36,.15); color: var(--warn); }
+  .kpis { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0 2px; }
+  .kpi { background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 8px 14px; min-width: 130px; }
+  .kpi .k { font-size: 11px; color: var(--muted); }
+  .kpi .v { font: 16px var(--mono); margin-top: 2px; }
+  .muted { color: var(--muted); }
+  .errbox { background: rgba(248,113,113,.1); border: 1px solid rgba(248,113,113,.4); color: #fecaca;
+            border-radius: 10px; padding: 10px 14px; margin-top: 12px; font: 12px var(--mono); white-space: pre-wrap; }
+  pre.curl { background: #0b1120; border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px;
+             overflow-x: auto; font: 12px/1.6 var(--mono); color: #b8c6e6; }
+  details { margin-top: 10px; }
+  summary { cursor: pointer; color: var(--accent2); font-size: 12.5px; }
+  .legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 11.5px; color: var(--muted); margin-top: 4px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; }
+  footer { max-width: 1180px; margin: 0 auto; padding: 0 28px 40px; color: var(--muted); font-size: 12px; }
+  .spin { display: inline-block; width: 12px; height: 12px; border: 2px solid rgba(255,255,255,.35);
+          border-top-color: #06121f; border-radius: 50%; animation: sp .7s linear infinite; vertical-align: -2px; margin-right: 6px; }
+  @keyframes sp { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<header>
+  <h1>两个印刷工位 · 窄带链路联合训练套印偏差预测模型
+    <span id="healthBadge" class="badge">检查服务中…</span>
+  </h1>
+  <div class="sub">
+    工位 A / B 各用 NumPy 从内置样本计算梯度；每侧每步发送一份稀疏梯度报文，
+    <b>坐标编号（uint16, 2B）与数值（float32, 4B）都计入调用方给定的字节上限</b>，
+    未发完的坐标余量结转到下一步；聚合端收齐同一步两侧报文才更新权重，
+    工作器收到 ACK 后才扣减已送达梯度；ACK 丢失时同报文重发，训练状态与无故障完全一致。
+  </div>
+</header>
+
+<main>
+  <!-- ============ 实验一：字节扫描 ============ -->
+  <section class="card">
+    <h2><span class="tag">实验 1</span>调小梯度报文，验证损失怎么变？ <span class="muted" style="font-weight:400">POST /api/sweep</span></h2>
+    <p class="hint">对每个字节上限跑一次完整试跑，返回各步验证损失曲线与最终损失。默认 6 档 cap 对应每报文最多 1/2/3/5/10/22 个坐标（报文 14/20/26/38/68/140 字节）。</p>
+    <div class="controls">
+      <label class="field">步数 steps
+        <input id="swSteps" type="number" value="24" min="1" max="120" />
+      </label>
+      <label class="field">学习率 lr
+        <input id="swLr" type="number" value="0.12" step="0.01" min="0.0001" max="2" />
+      </label>
+      <label class="field">字节上限 caps（点击切换）
+        <div class="caps" id="capPicker">
+          <label><input type="checkbox" value="14" checked>14B·1坐标</label>
+          <label><input type="checkbox" value="20" checked>20B·2</label>
+          <label><input type="checkbox" value="26" checked>26B·3</label>
+          <label><input type="checkbox" value="38" checked>38B·5</label>
+          <label><input type="checkbox" value="68" checked>68B·10</label>
+          <label><input type="checkbox" value="140" checked>140B·全22</label>
+        </div>
+      </label>
+      <button class="run" id="btnSweep">运行字节扫描</button>
+    </div>
+    <div id="sweepErr"></div>
+    <div class="charts">
+      <div class="chart-box"><h3>最终验证损失 vs 每侧每步字节上限</h3><div id="chartFinal"></div></div>
+      <div class="chart-box"><h3>各 cap 的逐拍验证损失曲线</h3><div id="chartCurves"></div>
+        <div class="legend" id="curveLegend"></div>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table id="sweepTable">
+        <thead><tr><th>cap (B)</th><th>每报文最多坐标</th><th>初始 val_loss</th><th>最终 val_loss</th>
+          <th>A 实发字节合计</th><th>B 实发字节合计</th><th>末拍 A 余量坐标</th><th>末拍 B 余量坐标</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- ============ 实验二：单次试跑 + 故障 ============ -->
+  <section class="card">
+    <h2><span class="tag">实验 2</span>单次试跑：逐拍字节 / 权重 / 两侧余量 / 验证损失 <span class="muted" style="font-weight:400">POST /api/trial</span></h2>
+    <p class="hint">可注入“一侧收不到确认”：故障侧在指定步丢失前 N 个 ACK，随后重发同一报文。下表“实发字节”包含重传字节；权重与余量只按送达一次记账。</p>
+    <div class="controls">
+      <label class="field">步数
+        <input id="tSteps" type="number" value="16" min="1" max="120" />
+      </label>
+      <label class="field">lr
+        <input id="tLr" type="number" value="0.12" step="0.01" />
+      </label>
+      <label class="field">max_bytes
+        <input id="tCap" type="number" value="26" min="14" max="4096" />
+      </label>
+      <label class="field" style="flex-direction:row;align-items:center;gap:6px;padding-bottom:8px">
+        <input id="fEnable" type="checkbox" checked style="width:auto" /> 注入 ACK 丢失
+      </label>
+      <label class="field">故障侧
+        <select id="fSide"><option value="A">A 工位</option><option value="B">B 工位</option></select>
+      </label>
+      <label class="field">故障步(0基)
+        <input id="fStep" type="number" value="3" min="0" max="119" />
+      </label>
+      <label class="field">丢失 ACK 次数
+        <input id="fDrops" type="number" value="1" min="1" max="3" />
+      </label>
+      <button class="run" id="btnTrial">运行试跑</button>
+      <button class="ghost" id="btnCompare">无故障 vs 故障 对照</button>
+    </div>
+    <div id="trialErr"></div>
+    <div class="kpis" id="trialKpis"></div>
+    <div class="charts">
+      <div class="chart-box"><h3>逐拍验证损失（实线）与故障标记</h3><div id="chartTrialLoss"></div></div>
+      <div class="chart-box"><h3>每步实发字节数（含重传）</h3><div id="chartTrialBytes"></div></div>
+    </div>
+    <div id="compareBox"></div>
+    <div class="table-wrap">
+      <table id="trialTable">
+        <thead><tr><th>步</th><th>A 字节</th><th>B 字节</th><th>A 重发</th><th>B 重发</th>
+          <th>ACK 丢失</th><th>val_loss</th><th>更新范数</th>
+          <th>A 余量(坐标/字节)</th><th>B 余量(坐标/字节)</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <details>
+      <summary>查看最后一步权重向量与两侧余量坐标明细（JSON）</summary>
+      <pre class="curl" id="trialDetail" style="max-height:320px;overflow:auto">运行试跑后显示…</pre>
+    </details>
+  </section>
+
+  <!-- ============ curl 示例 ============ -->
+  <section class="card">
+    <h2><span class="tag">API</span>可直接试跑的请求</h2>
+    <p class="hint">Docker Compose 启动后（<code>docker compose up --build</code>），在项目根目录执行 <code>./examples/requests.sh</code> 可依次调用全部接口。</p>
+    <pre class="curl"># 字节扫描（回答“报文调小对验证损失的影响”）
+curl -sS http://localhost:8000/api/sweep -X POST \
+  -H 'Content-Type: application/json' -d '{}'
+
+# 小报文 + A 侧第 3 步 ACK 丢失重发
+curl -sS http://localhost:8000/api/trial -X POST \
+  -H 'Content-Type: application/json' \
+  -d '{"steps":16,"max_bytes":26,"fault":{"side":"A","step":3,"drops":1}}'
+
+# 故障奇偶对照（state_identical 必须为 true）
+curl -sS http://localhost:8000/api/compare -X POST \
+  -H 'Content-Type: application/json' \
+  -d '{"steps":16,"max_bytes":38,"fault":{"side":"B","step":4,"drops":1}}'
+
+# 服务端内置自检
+curl -sS http://localhost:8000/api/selftest</pre>
+  </section>
+</main>
+
+<footer>
+  项目：两印刷工位窄带链路联合套印偏差预测 · FastAPI + NumPy · Docker Compose 三服务（worker-a / worker-b / api）。
+  线格式：8B 头 + 每坐标 6B（uint16 编号 + float32 值），坐标编号计入字节上限。
+</footer>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const COLORS = ["#5eead4", "#60a5fa", "#fbbf24", "#f472b6", "#a78bfa", "#fb923c", "#34d399"];
+
+async function api(path, body) {
+  const opt = body === undefined ? {} : { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body) };
+  const r = await fetch(path, opt);
+  const txt = await r.text();
+  let data; try { data = JSON.parse(txt); } catch { data = { detail: txt }; }
+  if (!r.ok) throw new Error(data.detail || ("HTTP " + r.status));
+  return data;
+}
+function errBox(el, e) { el.innerHTML = '<div class="errbox">' + escapeHtml(String(e.message || e)) + "</div>"; }
+function clearErr(el) { el.innerHTML = ""; }
+function escapeHtml(s) { return s.replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+function fmt(x, n=4) { return typeof x === "number" && isFinite(x) ? x.toFixed(n) : String(x); }
+
+// ---------- tiny SVG charts ----------
+function lineChart(el, series, opts = {}) {
+  // series: [{name, color, points:[{x,y}], dashed?}]
+  const W = 560, H = 210, P = {l: 46, r: 14, t: 14, b: 28};
+  const allX = series.flatMap(s => s.points.map(p => p.x));
+  const allY = series.flatMap(s => s.points.map(p => p.y));
+  let xmin = opts.xMin ?? Math.min(...allX), xmax = opts.xMax ?? Math.max(...allX);
+  let ymin = opts.yMin ?? Math.min(...allY), ymax = opts.yMax ?? Math.max(...allY);
+  if (opts.yPad !== false) { const pad = (ymax - ymin) || 1; ymin -= pad*0.08; ymax += pad*0.08; }
+  const sx = x => P.l + (x - xmin) / ((xmax - xmin) || 1) * (W - P.l - P.r);
+  const sy = y => H - P.b - (y - ymin) / ((ymax - ymin) || 1) * (H - P.t - P.b);
+  let svg = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg">`;
+  // grid + y labels
+  for (let i = 0; i <= 4; i++) {
+    const y = ymin + (ymax - ymin) * i / 4, yy = sy(y);
+    svg += `<line x1="${P.l}" y1="${yy}" x2="${W-P.r}" y2="${yy}" stroke="#2b3856" stroke-width="1"/>`;
+    svg += `<text x="${P.l-6}" y="${yy+3.5}" fill="#93a1c0" font-size="10" text-anchor="end" font-family="monospace">${y.toFixed(3)}</text>`;
+  }
+  // x labels (first/mid/last)
+  [xmin, (xmin+xmax)/2, xmax].forEach(x => {
+    svg += `<text x="${sx(x)}" y="${H-8}" fill="#93a1c0" font-size="10" text-anchor="middle" font-family="monospace">${opts.xLabel ? opts.xLabel(x) : x}</text>`;
+  });
+  // fault marker
+  (opts.markers || []).forEach(m => {
+    const x = sx(m.x);
+    svg += `<line x1="${x}" y1="${P.t}" x2="${x}" y2="${H-P.b}" stroke="${m.color||'#f87171'}" stroke-width="1.4" stroke-dasharray="4 3"/>`;
+    svg += `<text x="${x+3}" y="${P.t+10}" fill="${m.color||'#f87171'}" font-size="10" font-family="monospace">${m.label||''}</text>`;
+  });
+  series.forEach(s => {
+    const d = s.points.map((p,i) => (i ? "L" : "M") + sx(p.x).toFixed(1) + " " + sy(p.y).toFixed(1)).join(" ");
+    svg += `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="2" ${s.dashed ? 'stroke-dasharray="5 4"' : ""}/>`;
+    s.points.forEach(p => { svg += `<circle cx="${sx(p.x)}" cy="${sy(p.y)}" r="${s.r || 2.6}" fill="${s.color}"/>`; });
+  });
+  svg += "</svg>";
+  el.innerHTML = svg;
+}
+
+function barChartBytes(el, steps, bytesA, bytesB, faultSteps) {
+  const W = 560, H = 210, P = {l: 46, r: 14, t: 14, b: 28};
+  const maxV = Math.max(1, ...bytesA, ...bytesB);
+  const n = steps.length;
+  const bw = Math.max(2, (W - P.l - P.r) / n * 0.38);
+  const groupW = (W - P.l - P.r) / n;
+  const sy = v => H - P.b - v / maxV * (H - P.t - P.b);
+  let svg = `<svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg">`;
+  for (let i = 0; i <= 4; i++) { const y = maxV*i/4, yy = sy(y);
+    svg += `<line x1="${P.l}" y1="${yy}" x2="${W-P.r}" y2="${yy}" stroke="#2b3856"/>`;
+    svg += `<text x="${P.l-6}" y="${yy+3.5}" fill="#93a1c0" font-size="10" text-anchor="end" font-family="monospace">${Math.round(y)}</text>`; }
+  steps.forEach((t, i) => {
+    const cx = P.l + groupW*i + groupW/2;
+    const fa = faultSteps.has(t);
+    svg += `<rect x="${cx-bw-1}" y="${sy(bytesA[i])}" width="${bw}" height="${H-P.b-sy(bytesA[i])}" fill="${fa ? '#f87171' : '#5eead4'}" rx="1.5"/>`;
+    svg += `<rect x="${cx+1}" y="${sy(bytesB[i])}" width="${bw}" height="${H-P.b-sy(bytesB[i])}" fill="${fa ? '#fbbf24' : '#60a5fa'}" rx="1.5"/>`;
+    if (n <= 24 || i % Math.ceil(n/12) === 0)
+      svg += `<text x="${cx}" y="${H-8}" fill="#93a1c0" font-size="9" text-anchor="middle" font-family="monospace">${t}</text>`;
+  });
+  svg += `<text x="${P.l}" y="${P.t+2}" fill="#93a1c0" font-size="10">字节（含重传）</text></svg>`;
+  el.innerHTML = svg;
+}
+
+// ---------- health ----------
+api("/health", undefined).then(h => {
+  const b = $("healthBadge");
+  b.textContent = "服务正常 · " + h.worker_mode + " 模式";
+  b.className = "badge ok";
+}).catch(e => { const b = $("healthBadge"); b.textContent = "API 不可达"; b.className = "badge err"; });
+
+// ---------- sweep ----------
+$("btnSweep").addEventListener("click", async () => {
+  const btn = $("btnSweep"); btn.disabled = true; btn.innerHTML = '<span class="spin"></span>扫描中…';
+  clearErr($("sweepErr"));
+  try {
+    const caps = [...document.querySelectorAll("#capPicker input:checked")].map(i => Number(i.value));
+    if (!caps.length) throw new Error("至少选择一个 cap");
+    const data = await api("/api/sweep", { steps: Number($("swSteps").value), lr: Number($("swLr").value), caps });
+    const rows = data.results;
+    // final-loss vs cap
+    lineChart($("chartFinal"), [{ name: "final val_loss", color: "#5eead4",
+      points: rows.map(r => ({ x: r.max_bytes, y: r.final_val_loss, r: 3.4 })) }],
+      { xLabel: x => x + "B" });
+    // curves
+    const series = rows.map((r, i) => ({ name: r.max_bytes + "B", color: COLORS[i % COLORS.length],
+      points: r.val_loss_curve.map((v, t) => ({ x: t, y: v })) }));
+    lineChart($("chartCurves"), series);
+    $("curveLegend").innerHTML = rows.map((r, i) =>
+      `<span><i style="background:${COLORS[i % COLORS.length]}"></i>${r.max_bytes}B (${r.max_coords_per_message}坐标)</span>`).join("");
+    $("sweepTable").querySelector("tbody").innerHTML = rows.map(r => `
+      <tr><td>${r.max_bytes}</td><td>${r.max_coords_per_message}</td>
+      <td>${fmt(r.initial_val_loss, 5)}</td><td><b>${fmt(r.final_val_loss, 5)}</b></td>
+      <td>${r.bytes_sent_by_side.A}</td><td>${r.bytes_sent_by_side.B}</td>
+      <td>${r.final_pending_coords.A}</td><td>${r.final_pending_coords.B}</td></tr>`).join("");
+  } catch (e) { errBox($("sweepErr"), e); }
+  finally { btn.disabled = false; btn.textContent = "运行字节扫描"; }
+});
+
+// ---------- trial ----------
+function trialPayload() {
+  const p = { steps: Number($("tSteps").value), lr: Number($("tLr").value), max_bytes: Number($("tCap").value) };
+  if ($("fEnable").checked) {
+    const step = Number($("fStep").value);
+    if (step >= p.steps) throw new Error("故障步必须小于步数");
+    p.fault = { side: $("fSide").value, step, drops: Number($("fDrops").value) };
+  }
+  return p;
+}
+
+function renderTrial(data, parity) {
+  const steps = data.steps;
+  const faultSteps = new Set((data.fault_events || []).map(e => e.step));
+  // KPIs
+  const fl = data.final.val_loss;
+  const extra = data.totals.retransmit_bytes;
+  $("trialKpis").innerHTML = `
+    <div class="kpi"><div class="k">初始验证损失</div><div class="v">${fmt(data.initial_val_loss,5)}</div></div>
+    <div class="kpi"><div class="k">最终验证损失</div><div class="v" style="color:var(--accent)">${fmt(fl,5)}</div></div>
+    <div class="kpi"><div class="k">实发字节 A / B（含重传）</div><div class="v">${data.totals.bytes_sent.A} / ${data.totals.bytes_sent.B}</div></div>
+    <div class="kpi"><div class="k">重传额外字节 A / B</div><div class="v" style="color:${(extra.A+extra.B)>0?'var(--warn)':'var(--muted)'}">${extra.A} / ${extra.B}</div></div>
+    <div class="kpi"><div class="k">末拍余量坐标 A / B</div><div class="v">${data.final.carryover.A.pending_coords} / ${data.final.carryover.B.pending_coords}</div></div>
+    ${parity ? `<div class="kpi"><div class="k">故障奇偶对照</div><div class="v">
+      <span class="pill ${parity.state_identical ? "good" : "bad"}">${parity.state_identical ? "状态完全一致" : "不一致"}</span>
+      <div style="font-size:11px;color:var(--muted);margin-top:4px">权重最大差 ${parity.max_weights_abs_diff.toExponential(1)}</div></div></div>` : ""}`;
+  // loss chart with markers
+  lineChart($("chartTrialLoss"), [{ name: "val_loss", color: "#5eead4",
+      points: steps.map(s => ({ x: s.step, y: s.val_loss })) }],
+    { markers: (data.fault_events || []).map(e => ({ x: e.step, label: "ACK丢", color: "#f87171" })) });
+  barChartBytes($("chartTrialBytes"), steps.map(s => s.step),
+    steps.map(s => s.bytes_sent.A), steps.map(s => s.bytes_sent.B), faultSteps);
+  // table
+  $("trialTable").querySelector("tbody").innerHTML = steps.map(s => {
+    const dropped = s.ack_dropped.A || s.ack_dropped.B;
+    const dropTxt = [s.ack_dropped.A ? "A" : null, s.ack_dropped.B ? "B" : null].filter(Boolean).join(",") || "—";
+    const ca = s.carryover.A, cb = s.carryover.B;
+    return `<tr${dropped ? ' style="background:rgba(248,113,113,.07)"' : ""}>
+      <td>${s.step} <span class="muted">/ ${s.round}</span></td>
+      <td>${s.bytes_sent.A}${s.retries.A ? ` <span class="pill warn">×${s.attempts.A}</span>` : ""}</td>
+      <td>${s.bytes_sent.B}${s.retries.B ? ` <span class="pill warn">×${s.attempts.B}</span>` : ""}</td>
+      <td>${s.retransmit_bytes.A || "—"}</td><td>${s.retransmit_bytes.B || "—"}</td>
+      <td>${dropTxt}</td><td>${fmt(s.val_loss, 6)}</td><td>${fmt(s.update_norm, 4)}</td>
+      <td>${ca.pending_coords} · ${ca.pending_wire_bytes}B</td>
+      <td>${cb.pending_coords} · ${cb.pending_wire_bytes}B</td></tr>`;
+  }).join("");
+  $("trialDetail").textContent = JSON.stringify({
+    final_weights: data.final.weights,
+    final_carryover: data.final.carryover,
+    fault_events: data.fault_events,
+  }, null, 2);
+}
+
+$("btnTrial").addEventListener("click", async () => {
+  const btn = $("btnTrial"); btn.disabled = true; btn.innerHTML = '<span class="spin"></span>试跑中…';
+  clearErr($("trialErr")); $("compareBox").innerHTML = "";
+  try {
+    const payload = trialPayload();
+    const data = await api("/api/trial", payload);
+    renderTrial(data, null);
+  } catch (e) { errBox($("trialErr"), e); }
+  finally { btn.disabled = false; btn.textContent = "运行试跑"; }
+});
+
+$("btnCompare").addEventListener("click", async () => {
+  const btn = $("btnCompare"); btn.disabled = true; btn.textContent = "对照中…";
+  clearErr($("trialErr"));
+  try {
+    const payload = trialPayload();
+    // Compare always needs a fault; if the checkbox is off, use a default one.
+    if (!payload.fault) payload.fault = { side: "A", step: Math.min(3, payload.steps - 1), drops: 1 };
+    const data = await api("/api/compare", payload);
+    renderTrial(data.faulted, data.parity);
+    const p = data.parity;
+    const badRows = p.per_step.filter(r => r.weights_max_abs_diff !== 0 || r.val_loss_diff !== 0);
+    $("compareBox").innerHTML = `
+      <div class="kpis">
+        <div class="kpi"><div class="k">对照结论</div><div class="v"><span class="pill ${p.state_identical ? "good" : "bad"}">${p.state_identical ? "无故障与故障运行逐拍一致" : "存在偏差"}</span></div></div>
+        <div class="kpi"><div class="k">最大权重差</div><div class="v">${p.max_weights_abs_diff.toExponential(2)}</div></div>
+        <div class="kpi"><div class="k">最大验证损失差</div><div class="v">${p.max_val_loss_diff.toExponential(2)}</div></div>
+        <div class="kpi"><div class="k">故障运行多传字节 A/B</div><div class="v" style="color:var(--warn)">${p.traffic_bytes_extra_fault_run.A} / ${p.traffic_bytes_extra_fault_run.B}</div></div>
+      </div>
+      ${badRows.length ? '<div class="errbox">发现状态差异：' + escapeHtml(JSON.stringify(badRows.slice(0,5))) + "</div>" : ""}`;
+  } catch (e) { errBox($("trialErr"), e); }
+  finally { btn.disabled = false; btn.textContent = "无故障 vs 故障 对照"; }
+});
+
+// auto-run sweep once on load for immediate feedback
+window.addEventListener("load", () => setTimeout(() => $("btnSweep").click(), 300));
+</script>
+</body>
+</html>

@@ -1,0 +1,88 @@
+# Two printing-station CPU workers + one FastAPI aggregator/trial API.
+#
+#   docker compose up --build
+#   curl http://localhost:8000/api/sweep -X POST -H 'Content-Type: application/json' -d '{}'
+#
+# Worker containers listen on 8001 inside their own network namespace; the
+# API reaches them by Compose service name. Host-side debug ports are bound to
+# 127.0.0.1 only.
+
+services:
+  worker-a:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: register-training:1.0
+    container_name: reg-worker-a
+    command:
+      - uvicorn
+      - app.worker_main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8001"
+    environment:
+      WORKER_SIDE: A
+    ports:
+      - "127.0.0.1:8001:8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3).status == 200 else 1)"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+
+  worker-b:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: register-training:1.0
+    container_name: reg-worker-b
+    command:
+      - uvicorn
+      - app.worker_main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8001"
+    environment:
+      WORKER_SIDE: B
+    ports:
+      - "127.0.0.1:8002:8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3).status == 200 else 1)"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: register-training:1.0
+    container_name: reg-api
+    command:
+      - uvicorn
+      - app.api_main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+    environment:
+      WORKER_MODE: http
+      WORKER_A_URL: http://worker-a:8001
+      WORKER_B_URL: http://worker-b:8001
+    ports:
+      - "8000:8000"
+    depends_on:
+      worker-a:
+        condition: service_healthy
+      worker-b:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).status == 200 else 1)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 8s
