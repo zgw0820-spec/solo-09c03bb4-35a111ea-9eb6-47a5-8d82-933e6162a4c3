@@ -38,7 +38,12 @@ from app.core.wire import (  # noqa: E402
     pack_message,
 )
 from app.core.worker import Worker  # noqa: E402
-from app.core.engine import FaultSpec, compare_reports, run_trial  # noqa: E402
+from app.core.engine import (  # noqa: E402
+    FaultSpec,
+    compare_reports,
+    compare_serial_pipeline,
+    run_trial,
+)
 
 FAILURES: list[str] = []
 CHECKS = 0
@@ -63,6 +68,21 @@ def post_json(url: str, payload: dict, timeout: float = 60.0) -> dict:
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode())
+
+
+def post_json_status(url: str, payload: dict, timeout: float = 60.0) -> tuple[int, dict]:
+    """POST and also return the HTTP status (for the expected 409 report)."""
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode())
 
 
 def get_json(url: str, timeout: float = 30.0) -> dict:
@@ -131,6 +151,66 @@ def test_gradient() -> None:
           gb["relative_error"] < 1e-5, f"rel_err={gb['relative_error']:.3e}")
 
 
+def test_pipeline_equivalence() -> None:
+    print("\n== pipeline vs original serial engine (state + wire bytes) ==")
+    cases = [
+        (14, 12, None),
+        (38, 12, None),
+        (140, 12, None),
+        (26, 10, FaultSpec("A", 3, 1)),
+        (38, 10, FaultSpec("B", 4, 1)),
+        (26, 10, FaultSpec("A", 5, 2)),
+        (68, 10, FaultSpec("B", 6, 1, delay_ms=120)),
+    ]
+    for cap, steps, fault in cases:
+        serial = run_trial(build_local_peers(), steps=steps, lr=C.DEFAULT_LR,
+                           max_bytes=cap, fault=fault, pipeline=False)
+        pipelined = run_trial(build_local_peers(), steps=steps, lr=C.DEFAULT_LR,
+                              max_bytes=cap, fault=fault, pipeline=True)
+        eq = compare_serial_pipeline(serial, pipelined)
+        tag = "clean" if fault is None else (
+            f"{fault.side}@t{fault.step} d{fault.drops} +{fault.delay_ms}ms"
+        )
+        ok = (
+            eq["state_identical"]
+            and eq["max_weights_abs_diff"] == 0.0
+            and eq["max_val_loss_diff"] == 0.0
+            and eq["max_carryover_diff"] == 0.0
+            and eq["max_step_bytes_sent_diff"] == 0
+            and all(v == 0 for v in eq["totals_bytes_sent_diff"].values())
+            and pipelined["final"]["val_loss"] == serial["final"]["val_loss"]
+        )
+        check(f"cap={cap:<3} steps={steps} fault={tag}", ok,
+              f"w_diff={eq['max_weights_abs_diff']:.1e} "
+              f"final={pipelined['final']['val_loss']:.6f} "
+              f"bytes={pipelined['totals']['bytes_sent']}")
+
+    # A slow confirmation on one station: the other station must pack its
+    # next-step message before the slow ACK finishes.
+    slow = run_trial(build_local_peers(), steps=8, lr=C.DEFAULT_LR, max_bytes=26,
+                     fault=FaultSpec("A", 2, 0, delay_ms=120), pipeline=True)
+    tl = slow["steps"][2]["timeline"]
+    check("slow A@t2: B confirms + prepares next round before A finishes",
+          tl["confirm_order"] == ["B", "A"]
+          and tl["next_prepare_before_other_confirm"]["B"] is True
+          and tl["event_order"] == ["confirm_end:B", "next_prepare_end:B",
+                                    "confirm_end:A", "next_prepare_end:A"],
+          f"order={tl['event_order']}")
+
+    # Final confirmation failure: report side/step, staged gradient unused.
+    failed = run_trial(build_local_peers(), steps=8, lr=C.DEFAULT_LR, max_bytes=38,
+                       fault=FaultSpec("B", 3, C.MAX_ACK_ATTEMPTS), pipeline=True)
+    disc = failed.get("discarded_next_prepares") or {}
+    check("all ACKs lost on B@t3 -> failed_side/failed_step, no next update",
+          failed["status"] == "confirmation_failed"
+          and failed["failed_side"] == "B" and failed["failed_step"] == 3
+          and failed["failure"]["next_update_applied"] is False
+          and failed["final"]["weights"] == failed["failure"]["weights_after_current_step"]
+          and set(disc) == {"A"} and disc["A"]["applied_to_update"] is False,
+          f"status={failed['status']} side={failed.get('failed_side')} "
+          f"step={failed.get('failed_step')} staged={list(disc)}")
+
+
 def test_ack_accounting() -> None:
     print("\n== worker deduction happens only after ACK ==")
     w = Worker("A")
@@ -194,7 +274,6 @@ def test_fault_parity() -> None:
         extra = parity["traffic_bytes_extra_fault_run"]
         # The faulty side must emit exactly `drops` extra full messages worth
         # of bytes at the fault step; the other side is untouched.
-        fault_step_trace = faulted["steps"][step]
         clean_step_trace = base["steps"][step]
         expected_extra_side = drops * clean_step_trace["message_bytes"][side]
         traffic_ok = extra[side] == expected_extra_side and extra[
@@ -280,6 +359,38 @@ def test_live_api(base_url: str) -> None:
               and p["max_val_loss_diff"] == 0.0,
               f"fault={cmp['injected_fault']} extra={p['traffic_bytes_extra_fault_run']}")
 
+        eq = post_json(f"{base_url}/api/equiv",
+                       {"steps": 10, "lr": C.DEFAULT_LR, "max_bytes": 38,
+                        "fault": {"side": "A", "step": 3, "drops": 2}})
+        e = eq["equivalence"]
+        check("POST /api/equiv serial vs pipeline identical incl. bytes",
+              e["state_identical"] and e["max_step_bytes_sent_diff"] == 0
+              and all(v == 0 for v in e["totals_bytes_sent_diff"].values()),
+              f"totals_diff={e['totals_bytes_sent_diff']}")
+
+        slow = post_json(f"{base_url}/api/trial",
+                         {"steps": 6, "lr": C.DEFAULT_LR, "max_bytes": 26,
+                          "fault": {"side": "A", "step": 2, "drops": 0,
+                                    "delay_ms": 150}})
+        tl = slow["steps"][2]["timeline"]
+        check("POST /api/trial slow confirmation -> pipelined overlap reported",
+              slow["status"] == "completed"
+              and tl["confirm_order"] == ["B", "A"]
+              and tl["next_prepare_before_other_confirm"]["B"] is True,
+              f"order={tl['event_order']}")
+
+        status, failed = post_json_status(f"{base_url}/api/trial",
+                                          {"steps": 6, "lr": C.DEFAULT_LR,
+                                           "max_bytes": 38,
+                                           "fault": {"side": "B", "step": 2,
+                                                     "drops": C.MAX_ACK_ATTEMPTS}})
+        check("POST /api/trial final confirmation failure -> 409 + side/step",
+              status == 409 and failed["failed_side"] == "B"
+              and failed["failed_step"] == 2
+              and failed["failure"]["next_update_applied"] is False,
+              f"HTTP {status} side={failed.get('failed_side')} "
+              f"step={failed.get('failed_step')}")
+
         selftest = get_json(f"{base_url}/api/selftest")
         check("GET /api/selftest all checks ok", selftest.get("ok") is True,
               f"checks={[(c['name'], c['ok']) for c in selftest['checks']]}")
@@ -297,6 +408,7 @@ def main() -> int:
     test_wire()
     test_gradient()
     test_ack_accounting()
+    test_pipeline_equivalence()
     test_fault_parity()
     test_sweep_table()
     if args.base_url:

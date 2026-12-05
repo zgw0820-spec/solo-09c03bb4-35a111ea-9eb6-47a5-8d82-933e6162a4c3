@@ -91,7 +91,8 @@ def prepare_message(trial_id: str, step: int, req: MessageRequest) -> dict:
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        # Includes re-preparing an already prepared round (use resend).
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return msg.to_dict()
 
 

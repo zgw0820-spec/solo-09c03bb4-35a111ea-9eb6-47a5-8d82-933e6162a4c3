@@ -15,9 +15,15 @@ gradient chunk decoded from that side's message (float32 values widened to
 float64).  Messages are keyed by ``(step, side, message_id)`` and duplicate
 retransmissions are idempotent, so a lost-ACK resend never applies the same
 gradient twice.
+
+Pipeline mode runs the two stations' confirmation handshakes concurrently,
+so ingestion is lock-protected; the weight update stays a single
+orchestrator-thread operation and is bit-identical to the serial engine.
 """
 
 from __future__ import annotations
+
+import threading
 
 import numpy as np
 
@@ -40,23 +46,28 @@ class Aggregator:
         self.inbox: dict[int, dict[str, WireMessage]] = {}
         self.applied_steps: set[int] = set()
         self.update_norms: dict[int, float] = {}
+        # Confirmations of both stations may run concurrently (pipeline mode);
+        # ingestion is therefore serialised.  The weight update itself only
+        # happens on the orchestrating thread, after both messages arrived.
+        self._lock = threading.Lock()
 
     # -- ingestion / idempotency --------------------------------------------
 
     def ingest(self, message: WireMessage) -> bool:
         """Store a message. Returns ``True`` if it was a new delivery."""
-        bucket = self.inbox.setdefault(int(message.step), {})
-        existing = bucket.get(message.side)
-        if existing is None:
-            bucket[message.side] = message
-            return True
-        if existing.message_id != message.message_id or existing.wire_hex != message.wire_hex:
-            raise ProtocolError(
-                f"conflicting messages for step {message.step} side {message.side}: "
-                f"{existing.message_id} vs {message.message_id}"
-            )
-        # Identical retransmission (ACK loss recovery): no-op.
-        return False
+        with self._lock:
+            bucket = self.inbox.setdefault(int(message.step), {})
+            existing = bucket.get(message.side)
+            if existing is None:
+                bucket[message.side] = message
+                return True
+            if existing.message_id != message.message_id or existing.wire_hex != message.wire_hex:
+                raise ProtocolError(
+                    f"conflicting messages for step {message.step} side {message.side}: "
+                    f"{existing.message_id} vs {message.message_id}"
+                )
+            # Identical retransmission (ACK loss recovery): no-op.
+            return False
 
     def has_both(self, step: int) -> bool:
         bucket = self.inbox.get(int(step))
@@ -78,9 +89,12 @@ class Aggregator:
             for idx, value in msg.pairs:
                 delta[int(idx)] += float(np.float64(np.float32(value)))
 
-        self.w = self.w - float(lr) * delta
-        self.applied_steps.add(step)
-        self.update_norms[step] = float(np.linalg.norm(delta))
+        # Exactly one update per step, in the same order and with the same
+        # operands as the serial engine -> bit-identical weights.
+        with self._lock:
+            self.w = self.w - float(lr) * delta
+            self.applied_steps.add(step)
+            self.update_norms[step] = float(np.linalg.norm(delta))
         return True
 
     # -- metrics -------------------------------------------------------------

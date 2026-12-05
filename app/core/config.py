@@ -97,4 +97,8 @@ SEED_STATION_B = 202
 SEED_VALIDATION = 777
 
 #: Maximum ACK attempts for one round/side when fault injection drops ACKs.
+#: Reaching this limit means the confirmation has finally failed.
 MAX_ACK_ATTEMPTS = 6
+
+#: Maximum simulated confirmation latency (fault.delay_ms) for one side/step.
+MAX_CONFIRM_DELAY_MS = 5000

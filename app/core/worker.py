@@ -37,6 +37,7 @@ class TrialState:
     pending: np.ndarray = field(default_factory=lambda: np.zeros(C.N_PARAMS, dtype=np.float32))
     outbox: dict[int, WireMessage] = field(default_factory=dict)
     acked_steps: set[int] = field(default_factory=set)
+    prepared_steps: set[int] = field(default_factory=set)
 
 
 class Worker:
@@ -77,6 +78,13 @@ class Worker:
         identical bytes after a lost confirmation.
         """
         st = self._state(trial_id)
+        step = int(step)
+        if step in st.prepared_steps:
+            # Preparing one round twice would stack the same gradient twice.
+            # Early/prepared messages are re-sent via :meth:`resend`.
+            raise ValueError(
+                f"round {step} already prepared on worker {self.side}; use resend"
+            )
         w = np.asarray(weights_flat, dtype=np.float64)
         if w.shape != (C.N_PARAMS,):
             raise ValueError(f"weights must have shape ({C.N_PARAMS},), got {w.shape}")
@@ -90,10 +98,11 @@ class Worker:
             st.pending,
             int(max_bytes),
             side=self.side,
-            step=int(step),
-            message_id=f"{self.side}-t{int(step)}",
+            step=step,
+            message_id=f"{self.side}-t{step}",
         )
-        st.outbox[int(step)] = message
+        st.outbox[step] = message
+        st.prepared_steps.add(step)
         return message
 
     def resend(self, trial_id: str, step: int) -> WireMessage:

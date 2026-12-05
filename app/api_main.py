@@ -11,8 +11,11 @@ Endpoints
 ---------
 GET  /health            - liveness + mode
 GET  /api/config        - defaults, wire format, built-in dataset summary
-POST /api/trial         - run one trial (optionally with an ACK-loss fault)
+POST /api/trial         - one trial (pipelined confirmation by default; optional
+                          ACK-loss / slow-confirmation fault; 409 report on
+                          final confirmation failure)
 POST /api/compare       - clean vs faulted run + exact state-parity report
+POST /api/equiv         - original serial engine vs pipeline, bit-identical check
 POST /api/sweep         - validation-loss vs byte-cap sweep (the headline experiment)
 GET  /api/selftest      - in-process key-flow self checks
 GET  /ui/               - tiny vanilla-JS trial dashboard
@@ -34,6 +37,7 @@ from .core.data import dataset_summary, get_station
 from .core.engine import (
     FaultSpec,
     compare_reports,
+    compare_serial_pipeline,
     run_trial,
     wire_format_info,
 )
@@ -77,7 +81,16 @@ peers = build_peers()
 class FaultSpecIn(BaseModel):
     side: Literal["A", "B"] = "A"
     step: int = Field(..., ge=0, le=C.MAX_STEPS - 1)
-    drops: int = Field(1, ge=1, le=3)
+    drops: int = Field(
+        1, ge=0, le=C.MAX_ACK_ATTEMPTS,
+        description="Number of ACKs to drop for this side/step. "
+                    f"{C.MAX_ACK_ATTEMPTS} means every attempt is lost (final failure).",
+    )
+    delay_ms: int = Field(
+        0, ge=0, le=C.MAX_CONFIRM_DELAY_MS,
+        description="Simulated confirmation latency (ms) for this side/step; "
+                    "exercises the pipelined confirmation path.",
+    )
 
 
 class TrialRequest(BaseModel):
@@ -93,8 +106,13 @@ class TrialRequest(BaseModel):
         None, description="Optional per-side overrides, e.g. {'A': 14, 'B': 68}."
     )
     fault: FaultSpecIn | None = Field(
-        None, description="Optional ACK-loss injection: drop the first `drops` ACK(s) "
-                          "for this side/step; the worker resends the identical message."
+        None, description="Optional ACK-loss / slow-confirmation injection."
+    )
+    pipeline: bool = Field(
+        True,
+        description="Pipelined confirmations (default): each station packs its "
+                    "next-step message immediately after its own ACK/deduction. "
+                    "false reproduces the original serial run.",
     )
 
 
@@ -169,12 +187,17 @@ def api_config() -> dict:
         },
         "datasets": dataset_summary(),
         "protocol": {
-            "round": "each step: both workers compute+pack -> aggregator applies once "
-                     "when both same-step messages arrive -> ACK/deduct -> resend on lost ACK",
+            "round": "pipelined: both same-step messages ingested -> one weight update -> "
+                     "concurrent ACK/deduct per side -> each side that finished its ACK "
+                     "immediately packs its next-step message with the new weights and "
+                     "its post-deduction remainder",
+            "next_update_gate": "the next weight update only happens after BOTH sides "
+                                "confirmed the current step AND both next-step messages arrived",
             "carryover": "unsent coordinates stay in worker float32 pending queue and are "
                          "stacked onto the next step's gradient",
-            "fault_parity": "faulted run weights/validation-loss/carryover are identical "
-                            "to clean run; only retransmission bytes increase",
+            "fault_parity": "faulted run weights/validation-loss/carryover and wire bytes "
+                            "are identical to the serial clean run; only retransmission "
+                            "bytes increase",
         },
     }
 
@@ -183,14 +206,20 @@ def api_config() -> dict:
 def create_trial(req: TrialRequest) -> dict:
     _validate_caps(req.caps)
     fault = _fault_from(req, req.steps)
-    return run_trial(
+    report = run_trial(
         peers,
         steps=req.steps,
         lr=req.lr,
         max_bytes=req.max_bytes,
         caps={k.upper(): int(v) for k, v in req.caps.items()} if req.caps else None,
         fault=fault,
+        pipeline=req.pipeline,
     )
+    # Final confirmation failure is a well-formed report, not a crash: return
+    # it with HTTP 409 and the failing station / step at the top level.
+    if report.get("status") == "confirmation_failed":
+        return JSONResponse(status_code=409, content=report)
+    return report
 
 
 @app.post("/api/compare")
@@ -208,6 +237,7 @@ def compare(req: CompareRequest) -> dict:
         lr=req.lr,
         max_bytes=req.max_bytes,
         caps={k.upper(): int(v) for k, v in req.caps.items()} if req.caps else None,
+        pipeline=req.pipeline,
     )
     baseline = run_trial(peers, fault=clean_fault, **common)
     faulted = run_trial(peers, fault=fault, **common)
@@ -218,6 +248,41 @@ def compare(req: CompareRequest) -> dict:
         "parity": parity,
         "baseline": baseline,
         "faulted": faulted,
+    }
+
+
+@app.post("/api/equiv")
+def equivalence(req: TrialRequest) -> dict:
+    """Compare the original serial engine with the pipelined engine.
+
+    Both runs use the same request (including any ACK-loss fault).  The
+    per-step weights, both sides' remainders, the validation loss and the
+    actual bytes handed to the link must be bit-identical.
+    """
+    _validate_caps(req.caps)
+    fault = _fault_from(req, req.steps)
+    common = dict(
+        steps=req.steps,
+        lr=req.lr,
+        max_bytes=req.max_bytes,
+        caps={k.upper(): int(v) for k, v in req.caps.items()} if req.caps else None,
+        fault=fault,
+    )
+    serial = run_trial(peers, pipeline=False, **common)
+    pipelined = run_trial(peers, pipeline=True, **common)
+    return {
+        "request": req.model_dump(),
+        "serial": {
+            "status": serial["status"],
+            "final_val_loss": serial["final"]["val_loss"],
+            "totals": serial["totals"],
+        },
+        "pipeline": {
+            "status": pipelined["status"],
+            "final_val_loss": pipelined["final"]["val_loss"],
+            "totals": pipelined["totals"],
+        },
+        "equivalence": compare_serial_pipeline(serial, pipelined),
     }
 
 
@@ -320,7 +385,6 @@ def selftest() -> dict:
     )
 
     # 3) Fault parity across caps and fault placements (fully in-process).
-    local_peers = build_local_peers()
     parity_cases = []
     all_parity_ok = True
     for cap, fside, fstep, drops in [
@@ -335,8 +399,14 @@ def selftest() -> dict:
         fault = FaultSpec(side=fside, step=min(fstep, steps - 1), drops=drops)
         faulted = run_trial(build_local_peers(), steps=steps, lr=C.DEFAULT_LR,
                             max_bytes=cap, fault=fault)
+        serial_faulted = run_trial(build_local_peers(), steps=steps, lr=C.DEFAULT_LR,
+                                   max_bytes=cap, fault=fault, pipeline=False)
+        equiv = compare_serial_pipeline(serial_faulted, faulted)
         parity = compare_reports(base, faulted)
-        case_ok = parity["state_identical"] and parity["max_weights_abs_diff"] == 0.0
+        case_ok = (
+            parity["state_identical"] and parity["max_weights_abs_diff"] == 0.0
+            and equiv["state_identical"] and equiv["max_step_bytes_sent_diff"] == 0
+        )
         all_parity_ok = all_parity_ok and case_ok
         parity_cases.append(
             {
@@ -345,18 +415,82 @@ def selftest() -> dict:
                 "max_weights_abs_diff": parity["max_weights_abs_diff"],
                 "max_val_loss_diff": parity["max_val_loss_diff"],
                 "extra_bytes_fault_run": parity["traffic_bytes_extra_fault_run"],
+                "serial_vs_pipeline_identical": equiv["state_identical"],
+                "serial_vs_pipeline_max_step_byte_diff":
+                    equiv["max_step_bytes_sent_diff"],
                 "ok": case_ok,
             }
         )
     checks.append(
         {
-            "name": "fault_ack_loss_parity",
+            "name": "fault_ack_loss_parity_and_serial_equivalence",
             "ok": all_parity_ok,
             "detail": {"cases": parity_cases},
         }
     )
 
-    # 4) The headline experiment must show the expected direction: smaller
+    # 4) Pipelined confirmation must not change any training state or byte.
+    eq = compare_serial_pipeline(
+        run_trial(build_local_peers(), steps=16, lr=C.DEFAULT_LR, max_bytes=26),
+        run_trial(build_local_peers(), steps=16, lr=C.DEFAULT_LR, max_bytes=26,
+                  pipeline=True),
+    )
+    checks.append(
+        {
+            "name": "pipeline_matches_serial_exactly",
+            "ok": (
+                eq["state_identical"] and eq["max_weights_abs_diff"] == 0.0
+                and eq["max_val_loss_diff"] == 0.0
+                and eq["max_carryover_diff"] == 0.0
+                and eq["max_step_bytes_sent_diff"] == 0
+            ),
+            "detail": eq,
+        }
+    )
+
+    # 5) A slow confirmation must overlap with the other station's packing,
+    #    and losing every ACK must surface the failing station/step.
+    slow = run_trial(
+        build_local_peers(), steps=6, lr=C.DEFAULT_LR, max_bytes=26,
+        fault=FaultSpec(side="A", step=2, drops=0, delay_ms=100),
+    )
+    timing = slow["steps"][2]["timeline"]
+    checks.append(
+        {
+            "name": "slow_confirmation_overlaps_next_prepare",
+            "ok": (
+                slow["status"] == "completed"
+                and timing["confirm_order"] == ["B", "A"]
+                and timing["next_prepare_before_other_confirm"]["B"] is True
+            ),
+            "detail": timing,
+        }
+    )
+    failed = run_trial(
+        build_local_peers(), steps=6, lr=C.DEFAULT_LR, max_bytes=38,
+        fault=FaultSpec(side="B", step=3, drops=C.MAX_ACK_ATTEMPTS),
+    )
+    checks.append(
+        {
+            "name": "final_confirmation_failure_reports_side_and_step",
+            "ok": (
+                failed["status"] == "confirmation_failed"
+                and failed["failed_side"] == "B"
+                and failed["failed_step"] == 3
+                and failed["failure"]["next_update_applied"] is False
+                and failed["final"]["weights"]
+                == failed["failure"]["weights_after_current_step"]
+            ),
+            "detail": {
+                "status": failed["status"],
+                "failed_side": failed["failed_side"],
+                "failed_step": failed["failed_step"],
+                "discarded_next_prepares": failed.get("discarded_next_prepares"),
+            },
+        }
+    )
+
+    # 6) The headline experiment must show the expected direction: smaller
     #    caps cannot beat the full-message run at the same step budget.
     sweep_rows = []
     for cap in [14, 26, 68, 140]:
@@ -375,6 +509,8 @@ def selftest() -> dict:
     return {
         "ok": all(c["ok"] for c in checks),
         "mode": WORKER_MODE,
+        "execution": {"mode": "pipeline", "concurrent_confirmation": True,
+                      "early_next_round_prepare": True},
         "checks": checks,
         "note": "These checks run the core engine with in-process NumPy workers; "
                 "the HTTP worker topology is exercised by "

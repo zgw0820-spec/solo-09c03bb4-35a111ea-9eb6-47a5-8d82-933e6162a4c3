@@ -55,7 +55,30 @@ curl -sS -X POST "$BASE_URL/api/compare" \
   -d '{"steps": 16, "lr": 0.12, "max_bytes": 38,
        "fault": {"side": "B", "step": 4, "drops": 1}}' | pp
 
-section "07 服务端内置关键流程自检（线格式/梯度/故障奇偶/扫描方向）" \
+section "07 指定工位某一步慢确认：B 先完成确认并备好下一步，A 仍在等/重发" \
+  "curl -sS -X POST $BASE_URL/api/trial -d '{\"steps\":12,\"max_bytes\":38,\"fault\":{\"side\":\"A\",\"step\":3,\"drops\":1,\"delay_ms\":300}}'"
+curl -sS -X POST "$BASE_URL/api/trial" \
+  -H 'Content-Type: application/json' \
+  -d '{"steps": 12, "lr": 0.12, "max_bytes": 38,
+       "fault": {"side": "A", "step": 3, "drops": 1, "delay_ms": 300}}' \
+  | "$PY" -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps({"trial_id":d["trial_id"],"execution":d["execution"],"step3_timeline":d["steps"][3]["timeline"],"final":d["final"],"totals":d["totals"]}, ensure_ascii=False, indent=2))'
+
+section "08 流水线 vs 原串行引擎：逐拍权重/两侧余量/验证损失/实发字节完全一致" \
+  "curl -sS -X POST $BASE_URL/api/equiv -d '{\"steps\":16,\"max_bytes\":38,\"fault\":{\"side\":\"B\",\"step\":4,\"drops\":2}}'"
+curl -sS -X POST "$BASE_URL/api/equiv" \
+  -H 'Content-Type: application/json' \
+  -d '{"steps": 16, "lr": 0.12, "max_bytes": 38,
+       "fault": {"side": "B", "step": 4, "drops": 2}}' | pp
+
+section "09 确认最终失败：返回工位与步号，提前备好的梯度不推动下一步更新" \
+  "curl -sS -i -X POST $BASE_URL/api/trial -d '{\"steps\":8,\"max_bytes\":38,\"fault\":{\"side\":\"B\",\"step\":3,\"drops\":6}}'"
+curl -sS -i -X POST "$BASE_URL/api/trial" \
+  -H 'Content-Type: application/json' \
+  -d '{"steps": 8, "lr": 0.12, "max_bytes": 38,
+       "fault": {"side": "B", "step": 3, "drops": 6}}' \
+  | "$PY" -c 'import sys; t=sys.stdin.read(); i=t.find("{"); import json; d=json.loads(t[i:]); print(json.dumps({"status":d["status"],"failed_side":d["failed_side"],"failed_step":d["failed_step"],"failure":d["failure"],"discarded_next_prepares":d.get("discarded_next_prepares")}, ensure_ascii=False, indent=2))'
+
+section "10 服务端内置关键流程自检（线格式/梯度/故障奇偶/扫描方向）" \
   "curl -sS $BASE_URL/api/selftest"
 curl -sS "$BASE_URL/api/selftest" | pp
 

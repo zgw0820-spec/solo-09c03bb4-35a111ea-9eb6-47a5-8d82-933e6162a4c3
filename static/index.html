@@ -86,6 +86,9 @@
     <b>坐标编号（uint16, 2B）与数值（float32, 4B）都计入调用方给定的字节上限</b>，
     未发完的坐标余量结转到下一步；聚合端收齐同一步两侧报文才更新权重，
     工作器收到 ACK 后才扣减已送达梯度；ACK 丢失时同报文重发，训练状态与无故障完全一致。
+    确认阶段是<b>流水线</b>的：一侧扣账完成就立即用新权重和扣账后的余量备好下一步报文，
+    另一侧可以仍在等确认；但下一步更新要等两侧都确认完且下一步报文都收齐，
+    因此每步权重、余量、损失与实发字节和原串行试跑逐位一致。
   </div>
 </header>
 
@@ -132,7 +135,7 @@
   <!-- ============ 实验二：单次试跑 + 故障 ============ -->
   <section class="card">
     <h2><span class="tag">实验 2</span>单次试跑：逐拍字节 / 权重 / 两侧余量 / 验证损失 <span class="muted" style="font-weight:400">POST /api/trial</span></h2>
-    <p class="hint">可注入“一侧收不到确认”：故障侧在指定步丢失前 N 个 ACK，随后重发同一报文。下表“实发字节”包含重传字节；权重与余量只按送达一次记账。</p>
+    <p class="hint">可注入“一侧收不到确认 / 确认很慢”：故障侧在指定步丢失前 N 个 ACK 并模拟 M 毫秒延迟，随后重发同一报文。一侧完成确认后立即备好下一步（下表给出该步两侧确认结束与下一步备报完成的毫秒数与先后）；下一步更新仍等两侧都确认、两侧下一步报文都收齐。下表“实发字节”包含重传字节；权重与余量只按送达一次记账。</p>
     <div class="controls">
       <label class="field">步数
         <input id="tSteps" type="number" value="16" min="1" max="120" />
@@ -153,22 +156,30 @@
         <input id="fStep" type="number" value="3" min="0" max="119" />
       </label>
       <label class="field">丢失 ACK 次数
-        <input id="fDrops" type="number" value="1" min="1" max="3" />
+        <input id="fDrops" type="number" value="1" min="0" max="6" />
+      </label>
+      <label class="field">慢确认时延 ms（该侧该步）
+        <input id="fDelay" type="number" value="0" min="0" max="5000" step="10" />
       </label>
       <button class="run" id="btnTrial">运行试跑</button>
       <button class="ghost" id="btnCompare">无故障 vs 故障 对照</button>
     </div>
     <div id="trialErr"></div>
+    <div id="trialFail"></div>
     <div class="kpis" id="trialKpis"></div>
     <div class="charts">
       <div class="chart-box"><h3>逐拍验证损失（实线）与故障标记</h3><div id="chartTrialLoss"></div></div>
       <div class="chart-box"><h3>每步实发字节数（含重传）</h3><div id="chartTrialBytes"></div></div>
     </div>
+    <div class="chart-box" style="margin-top:14px"><h3>确认结束 → 下一步备报完成（每步以该步第一次确认为 t=0 的相对毫秒；A 青 / B 蓝；方块=确认结束，三角=备报完成）</h3><div id="chartTimeline"></div>
+      <div class="legend"><span><i style="background:#5eead4"></i>A</span><span><i style="background:#60a5fa"></i>B</span><span class="muted">故障/慢确认步会明显拉开两站的备报时点</span></div></div>
     <div id="compareBox"></div>
     <div class="table-wrap">
       <table id="trialTable">
         <thead><tr><th>步</th><th>A 字节</th><th>B 字节</th><th>A 重发</th><th>B 重发</th>
-          <th>ACK 丢失</th><th>val_loss</th><th>更新范数</th>
+          <th>ACK 丢失</th><th>确认结束 A/B (ms)</th><th>下一步备报 A/B (ms)</th>
+          <th>A 备报早于 B 确认?</th><th>B 备报早于 A 确认?</th>
+          <th>val_loss</th><th>更新范数</th>
           <th>A 余量(坐标/字节)</th><th>B 余量(坐标/字节)</th></tr></thead>
         <tbody></tbody>
       </table>
@@ -176,6 +187,10 @@
     <details>
       <summary>查看最后一步权重向量与两侧余量坐标明细（JSON）</summary>
       <pre class="curl" id="trialDetail" style="max-height:320px;overflow:auto">运行试跑后显示…</pre>
+    </details>
+    <details open>
+      <summary>确认流水线：每一步的确认结束 / 下一步备报完成先后</summary>
+      <pre class="curl" id="timelineDetail" style="max-height:280px;overflow:auto">运行试跑后显示…</pre>
     </details>
   </section>
 
@@ -217,7 +232,9 @@ async function api(path, body) {
   const r = await fetch(path, opt);
   const txt = await r.text();
   let data; try { data = JSON.parse(txt); } catch { data = { detail: txt }; }
-  if (!r.ok) throw new Error(data.detail || ("HTTP " + r.status));
+  if (!r.ok && !(r.status === 409 && data && data.status === "confirmation_failed")) {
+    throw new Error(data.detail || ("HTTP " + r.status));
+  }
   return data;
 }
 function errBox(el, e) { el.innerHTML = '<div class="errbox">' + escapeHtml(String(e.message || e)) + "</div>"; }
@@ -258,6 +275,51 @@ function lineChart(el, series, opts = {}) {
     svg += `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="2" ${s.dashed ? 'stroke-dasharray="5 4"' : ""}/>`;
     s.points.forEach(p => { svg += `<circle cx="${sx(p.x)}" cy="${sy(p.y)}" r="${s.r || 2.6}" fill="${s.color}"/>`; });
   });
+  svg += "</svg>";
+  el.innerHTML = svg;
+}
+
+function timelineChart(el, steps) {
+  // Per-step lanes: confirm_end (square) and next_prepare_end (triangle),
+  // normalised so the first confirmation of the step is t=0.
+  const rows = steps.filter(s => s.timeline && s.timeline.events && s.timeline.events.length);
+  if (!rows.length) { el.innerHTML = '<div class="muted">无流水线时间戳</div>'; return; }
+  const W = 560, rowH = 22, P = {l: 70, r: 16, t: 10, b: 22};
+  const H = P.t + P.b + rowH * rows.length;
+  let maxMs = 1;
+  const baseMs = s => {
+    const ce = s.timeline.confirm_end_ms || {};
+    return Math.min(...Object.values(ce).filter(v => v != null));
+  };
+  rows.forEach(s => {
+    const b = baseMs(s);
+    const ce = s.timeline.confirm_end_ms || {}, pe = s.timeline.next_prepare_end_ms || {};
+    Object.values(ce).forEach(v => { if (v != null) maxMs = Math.max(maxMs, v - b); });
+    Object.values(pe).forEach(v => { if (v != null) maxMs = Math.max(maxMs, v - b); });
+  });
+  const sx = v => P.l + v / maxMs * (W - P.l - P.r);
+  let svg = `<svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg">`;
+  rows.forEach((s, r) => {
+    const y = P.t + rowH * r + rowH / 2;
+    const b = baseMs(s);
+    svg += `<text x="${P.l-6}" y="${y+3.5}" fill="#93a1c0" font-size="10" text-anchor="end" font-family="monospace">t${s.step}</text>`;
+    svg += `<line x1="${P.l}" y1="${y}" x2="${W-P.r}" y2="${y}" stroke="#2b3856"/>`;
+    ["A", "B"].forEach((side, i) => {
+      const color = side === "A" ? "#5eead4" : "#60a5fa";
+      const yy = y + (i ? 5 : -5);
+      const ce = (s.timeline.confirm_end_ms || {})[side];
+      const pe = (s.timeline.next_prepare_end_ms || {})[side];
+      if (ce != null) svg += `<rect x="${sx(ce-b)-2.5}" y="${yy-2.5}" width="5" height="5" fill="${color}"/>`;
+      if (pe != null) {
+        const x = sx(pe-b);
+        svg += `<rect x="${x-3.5}" y="${yy-3.5}" width="7" height="7" fill="none" stroke="${color}" stroke-width="1.2"/>`;
+        svg += `<path d="M${x} ${yy-6} L${x+5} ${yy+4} L${x-5} ${yy+4} Z" fill="${color}" opacity="0.35"/>`;
+      }
+      if (ce != null && pe != null && pe > ce)
+        svg += `<line x1="${sx(ce-b)}" y1="${yy}" x2="${sx(pe-b)}" y2="${yy}" stroke="${color}" stroke-width="1" opacity="0.6"/>`;
+    });
+  });
+  svg += `<text x="${W-P.r}" y="${H-6}" fill="#93a1c0" font-size="9" text-anchor="end" font-family="monospace">max ${maxMs.toFixed(1)} ms</text>`;
   svg += "</svg>";
   el.innerHTML = svg;
 }
@@ -326,14 +388,33 @@ function trialPayload() {
   if ($("fEnable").checked) {
     const step = Number($("fStep").value);
     if (step >= p.steps) throw new Error("故障步必须小于步数");
-    p.fault = { side: $("fSide").value, step, drops: Number($("fDrops").value) };
+    const drops = Number($("fDrops").value);
+    const delay = Number($("fDelay").value);
+    p.fault = { side: $("fSide").value, step, drops, delay_ms: delay };
   }
   return p;
+}
+
+function fmtMsPair(pair) {
+  if (!pair) return "—";
+  const ms = v => v == null ? "—" : Number(v).toFixed(1);
+  return `${ms(pair.A)} / ${ms(pair.B)}`;
+}
+function flagMark(v) {
+  if (v === true) return '<span class="pill good">是</span>';
+  if (v === false) return '<span class="pill">否</span>';
+  return '<span class="muted">—</span>';
 }
 
 function renderTrial(data, parity) {
   const steps = data.steps;
   const faultSteps = new Set((data.fault_events || []).map(e => e.step));
+  // Final confirmation failure: explicit station/step banner.
+  const fail = data.status === "confirmation_failed" ? data : null;
+  $("trialFail").innerHTML = fail ? `<div class="errbox">确认最终失败：工位 ${escapeHtml(fail.failed_side)} · 第 ${fail.failed_step} 步（0 基，第 ${fail.failure && fail.failure.round} 轮）。
+    已确认步数 ${fail.steps.length}；失败步的聚合更新已生效，但提前备好的下一步梯度未参与任何更新
+    （next_update_applied=${fail.failure.next_update_applied}）。
+    已丢弃的提前备报：${escapeHtml(JSON.stringify(fail.discarded_next_prepares || {}))}</div>` : "";
   // KPIs
   const fl = data.final.val_loss;
   const extra = data.totals.retransmit_bytes;
@@ -352,17 +433,24 @@ function renderTrial(data, parity) {
     { markers: (data.fault_events || []).map(e => ({ x: e.step, label: "ACK丢", color: "#f87171" })) });
   barChartBytes($("chartTrialBytes"), steps.map(s => s.step),
     steps.map(s => s.bytes_sent.A), steps.map(s => s.bytes_sent.B), faultSteps);
+  timelineChart($("chartTimeline"), steps);
   // table
   $("trialTable").querySelector("tbody").innerHTML = steps.map(s => {
     const dropped = s.ack_dropped.A || s.ack_dropped.B;
     const dropTxt = [s.ack_dropped.A ? "A" : null, s.ack_dropped.B ? "B" : null].filter(Boolean).join(",") || "—";
     const ca = s.carryover.A, cb = s.carryover.B;
+    const tl = s.timeline || {};
+    const ahead = tl.next_prepare_before_other_confirm || {};
     return `<tr${dropped ? ' style="background:rgba(248,113,113,.07)"' : ""}>
       <td>${s.step} <span class="muted">/ ${s.round}</span></td>
       <td>${s.bytes_sent.A}${s.retries.A ? ` <span class="pill warn">×${s.attempts.A}</span>` : ""}</td>
       <td>${s.bytes_sent.B}${s.retries.B ? ` <span class="pill warn">×${s.attempts.B}</span>` : ""}</td>
       <td>${s.retransmit_bytes.A || "—"}</td><td>${s.retransmit_bytes.B || "—"}</td>
-      <td>${dropTxt}</td><td>${fmt(s.val_loss, 6)}</td><td>${fmt(s.update_norm, 4)}</td>
+      <td>${dropTxt}</td><td>${fmtMsPair(tl.confirm_end_ms)}</td>
+      <td>${fmtMsPair(tl.next_prepare_end_ms)}</td>
+      <td>${flagMark(ahead.A)}</td>
+      <td>${flagMark(ahead.B)}</td>
+      <td>${fmt(s.val_loss, 6)}</td><td>${fmt(s.update_norm, 4)}</td>
       <td>${ca.pending_coords} · ${ca.pending_wire_bytes}B</td>
       <td>${cb.pending_coords} · ${cb.pending_wire_bytes}B</td></tr>`;
   }).join("");
@@ -370,6 +458,16 @@ function renderTrial(data, parity) {
     final_weights: data.final.weights,
     final_carryover: data.final.carryover,
     fault_events: data.fault_events,
+  }, null, 2);
+  $("timelineDetail").textContent = JSON.stringify({
+    execution: data.execution,
+    per_step: steps.map(s => ({
+      step: s.step,
+      event_order: (s.timeline || {}).event_order,
+      confirm_end_ms: (s.timeline || {}).confirm_end_ms,
+      next_prepare_end_ms: (s.timeline || {}).next_prepare_end_ms,
+      next_prepare_before_other_confirm: (s.timeline || {}).next_prepare_before_other_confirm,
+    })),
   }, null, 2);
 }
 
